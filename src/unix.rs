@@ -1,18 +1,13 @@
 use crate::Error;
 
 use std::collections::HashSet;
-use std::ffi::{CStr, CString, c_char};
 use std::fs::{OpenOptions, create_dir_all, write};
-use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use std::ptr;
 
 mod ffi;
+mod hunspell;
 
-use crate::unix::ffi::{
-    Hunhandle, Hunspell_add, Hunspell_create, Hunspell_destroy, Hunspell_free_list,
-    Hunspell_remove, Hunspell_spell, Hunspell_suggest,
-};
+use crate::unix::hunspell::Engine;
 
 const DICT_DIRS: &[&str] = &[
     "/usr/share/hunspell",
@@ -119,10 +114,7 @@ fn personal_wordlist_path(locale: &str) -> PathBuf {
     base.join("spellkit").join(format!("{locale}.words"))
 }
 
-fn load_personal(
-    hunspell: *mut Hunhandle,
-    locale: &str,
-) -> Result<(HashSet<String>, PathBuf), Error> {
+fn load_personal(engine: &mut Engine, locale: &str) -> Result<(HashSet<String>, PathBuf), Error> {
     let personal_path = personal_wordlist_path(locale);
     let mut learned = HashSet::new();
     if personal_path.is_file() {
@@ -134,10 +126,10 @@ fn load_personal(
             if word.is_empty() || word.starts_with('#') {
                 continue;
             }
-            let Ok(cstr) = CString::new(word) else {
+            if word.contains('\0') {
                 continue;
-            };
-            unsafe { Hunspell_add(hunspell, cstr.as_ptr()) };
+            }
+            engine.add(word);
             learned.insert(word.to_owned());
         }
     }
@@ -260,7 +252,7 @@ impl WordChars {
     }
 }
 
-fn open_dictionary(locales: &[&str]) -> Result<(*mut Hunhandle, String, WordChars), Error> {
+fn open_dictionary(locales: &[&str]) -> Result<(Engine, String, WordChars), Error> {
     let dirs = dict_search_dirs();
     let Some((aff, dic, locale)) = find_dictionary(&dirs, locales) else {
         return Err(Error::DictionaryNotFound {
@@ -269,30 +261,16 @@ fn open_dictionary(locales: &[&str]) -> Result<(*mut Hunhandle, String, WordChar
         });
     };
     let word_chars = WordChars::from_aff(&aff);
-    let label = Some(locale.clone());
-    let aff_c =
-        CString::new(aff.as_os_str().as_bytes()).map_err(|_| Error::InitializationFailed {
-            locale: label.clone(),
-            message: "dictionary path contains NUL".into(),
-        })?;
-    let dic_c =
-        CString::new(dic.as_os_str().as_bytes()).map_err(|_| Error::InitializationFailed {
-            locale: label.clone(),
-            message: "dictionary path contains NUL".into(),
-        })?;
-    let hunspell = unsafe { Hunspell_create(aff_c.as_ptr(), dic_c.as_ptr()) };
-    if hunspell.is_null() {
-        return Err(Error::InitializationFailed {
-            locale: label.clone(),
-            message: "Hunspell_create returned null".into(),
-        });
-    }
-    Ok((hunspell, locale, word_chars))
+    let engine = Engine::new(&aff, &dic).map_err(|message| Error::InitializationFailed {
+        locale: Some(locale.clone()),
+        message,
+    })?;
+    Ok((engine, locale, word_chars))
 }
 
 #[derive(Debug)]
 pub struct Checker {
-    hunspell: *mut Hunhandle,
+    engine: Engine,
     locale: String,
     word_chars: WordChars,
     learned: HashSet<String>,
@@ -310,10 +288,10 @@ impl Checker {
                 }
             }
             match open_dictionary(&candidates) {
-                Ok((handle, locale, word_chars)) => {
-                    let (learned, personal_path) = load_personal(handle, &locale)?;
+                Ok((mut engine, locale, word_chars)) => {
+                    let (learned, personal_path) = load_personal(&mut engine, &locale)?;
                     return Ok(Checker {
-                        hunspell: handle,
+                        engine,
                         locale,
                         word_chars,
                         learned,
@@ -324,10 +302,10 @@ impl Checker {
                 Err(e) => return Err(e),
             }
         }
-        let (handle, locale, word_chars) = open_dictionary(DEFAULT_LOCALES)?;
-        let (learned, personal_path) = load_personal(handle, &locale)?;
+        let (mut engine, locale, word_chars) = open_dictionary(DEFAULT_LOCALES)?;
+        let (learned, personal_path) = load_personal(&mut engine, &locale)?;
         Ok(Checker {
-            hunspell: handle,
+            engine,
             locale,
             word_chars,
             learned,
@@ -337,10 +315,10 @@ impl Checker {
 
     pub fn with_locale(raw: &str, hunspell_locale: &str, _bcp47: &str) -> Result<Self, Error> {
         let candidates = crate::lookup_candidates(raw, hunspell_locale);
-        let (hunspell, locale, word_chars) = open_dictionary(&candidates)?;
-        let (learned, personal_path) = load_personal(hunspell, &locale)?;
+        let (mut engine, locale, word_chars) = open_dictionary(&candidates)?;
+        let (learned, personal_path) = load_personal(&mut engine, &locale)?;
         Ok(Checker {
-            hunspell,
+            engine,
             locale,
             word_chars,
             learned,
@@ -380,40 +358,14 @@ impl Checker {
     pub fn suggest(&self, word: &str) -> Vec<String> {
         const MAX: usize = 10;
 
-        let Ok(cstr) = CString::new(word) else {
-            return Vec::new();
-        };
-
-        unsafe {
-            let mut list: *mut *mut c_char = ptr::null_mut();
-            let n = Hunspell_suggest(self.hunspell, &mut list, cstr.as_ptr());
-            if n <= 0 || list.is_null() {
-                return Vec::new();
-            }
-
-            let mut out = Vec::new();
-            let take = (n as usize).min(MAX);
-            for i in 0..take {
-                let p = *list.add(i);
-                if p.is_null() {
-                    continue;
-                }
-                if let Ok(s) = CStr::from_ptr(p).to_str() {
-                    out.push(s.to_owned());
-                }
-            }
-            Hunspell_free_list(self.hunspell, &mut list, n);
-            out
-        }
+        self.engine.suggest(word, MAX)
     }
 
     pub fn check<'a>(&'a self, text: &'a str) -> impl Iterator<Item = SpellingError> + 'a {
-        let hunspell = self.hunspell;
+        let engine = &self.engine;
         let word_chars = &self.word_chars;
         words(text, word_chars).filter_map(move |(start, end, word)| {
-            let cstr = CString::new(word).ok()?;
-            let ok = unsafe { Hunspell_spell(hunspell, cstr.as_ptr()) } != 0;
-            if ok {
+            if engine.spell(word) {
                 None
             } else {
                 Some(SpellingError {
@@ -426,11 +378,7 @@ impl Checker {
     }
 
     pub fn ignore(&mut self, word: &str) {
-        let Ok(cstr) = CString::new(word) else {
-            return;
-        };
-
-        unsafe { Hunspell_add(self.hunspell, cstr.as_ptr()) };
+        self.engine.add(word);
     }
 
     pub fn learn(&mut self, word: &str) -> Result<(), Error> {
@@ -440,10 +388,12 @@ impl Checker {
         if self.learned.contains(word) {
             return Ok(());
         }
-        let cstr = CString::new(word).map_err(|_| Error::Io {
-            message: "word contains NUL".into(),
-        })?;
-        unsafe { Hunspell_add(self.hunspell, cstr.as_ptr()) };
+        if word.contains('\0') {
+            return Err(Error::Io {
+                message: "word contains NUL".into(),
+            });
+        }
+        self.engine.add(word);
         self.learned.insert(word.to_owned());
         append_word(&self.personal_path, word)
     }
@@ -452,24 +402,18 @@ impl Checker {
         if word.is_empty() {
             return Ok(());
         }
-        let cstr = CString::new(word).map_err(|_| Error::Io {
-            message: "word contains NUL".into(),
-        })?;
-        unsafe { Hunspell_remove(self.hunspell, cstr.as_ptr()) };
+        if word.contains('\0') {
+            return Err(Error::Io {
+                message: "word contains NUL".into(),
+            });
+        }
+        self.engine.remove(word);
         self.learned.remove(word);
         rewrite_wordlist(&self.personal_path, &self.learned)
     }
 
     pub fn has_learned(&self, word: &str) -> bool {
         !word.is_empty() && self.learned.contains(word)
-    }
-}
-
-impl Drop for Checker {
-    fn drop(&mut self) {
-        unsafe {
-            Hunspell_destroy(self.hunspell);
-        }
     }
 }
 
