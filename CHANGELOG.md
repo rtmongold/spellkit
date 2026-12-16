@@ -6,6 +6,9 @@ This project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+- Optional `spellbook` feature: Linux / other Unix checks with [Spellbook](https://github.com/helix-editor/spellbook), a pure-Rust spell checker that reads Hunspell dictionaries (MPL-2.0), instead of linking the system Hunspell library, using the same system dictionaries, search paths and personal wordlist. Dictionaries must be UTF-8 or ISO8859-1; the README lists the other main differences
+
 ### Fixed
 - Linux `Checker::new()` / `with_locale` no longer leak the Hunspell handle when reading the personal wordlist fails
 

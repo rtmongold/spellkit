@@ -1,13 +1,20 @@
 use crate::Error;
 
+use cfg_if::cfg_if;
 use std::collections::HashSet;
 use std::fs::{OpenOptions, create_dir_all, write};
 use std::path::{Path, PathBuf};
 
-mod ffi;
-mod hunspell;
-
-use crate::unix::hunspell::Engine;
+cfg_if! {
+    if #[cfg(feature = "spellbook")] {
+        mod spellbook;
+        use crate::unix::spellbook::Engine;
+    } else {
+        mod ffi;
+        mod hunspell;
+        use crate::unix::hunspell::Engine;
+    }
+}
 
 const DICT_DIRS: &[&str] = &[
     "/usr/share/hunspell",
