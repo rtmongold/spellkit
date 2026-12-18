@@ -15,7 +15,7 @@ Use the spell-checking facilities already on the user's system.
 | -------- | ------- |
 | macOS    | [`NSSpellChecker`] |
 | Windows  | [`ISpellChecker`] (Windows Spell Checker) |
-| Linux / other Unix | [`Hunspell`] with system dictionaries |
+| Linux / other Unix | [`Hunspell`] with system dictionaries (or [Spellbook] with the `spellbook` feature) |
 
 [`ISpellChecker`]: https://docs.microsoft.com/en-us/windows/desktop/api/spellcheck/nn-spellcheck-ispellchecker
 [`NSSpellChecker`]: https://developer.apple.com/documentation/appkit/nsspellchecker
@@ -29,7 +29,7 @@ This project is **based on** [euclio/spellbound](https://github.com/euclio/spell
 
 Spellkit does **not** bundle dictionaries or implement its own spelling algorithm. It wraps the platform backend and uses system / installed dictionaries. Behavior can differ across operating systems where the APIs differ.
 
-That is the distinction from crates that ship an engine and word lists (for example Spellbook).
+That is the distinction from crates that ship an engine and word lists (for example Spellbook). The optional `spellbook` feature checks with Spellbook, a pure-Rust spell checker that reads Hunspell dictionaries, but still uses the system's dictionaries and bundles none.
 
 ## Quick start
 
@@ -80,13 +80,13 @@ fn main() -> Result<(), spellkit::Error> {
 
 | | Linux | macOS | Windows |
 | --- | --- | --- | --- |
-| Backend | Hunspell | NSSpellChecker | ISpellChecker |
+| Backend | Hunspell (or Spellbook) | NSSpellChecker | ISpellChecker |
 | `Checker::new()` | `LC_ALL` / `LC_CTYPE` / `LANG` if a dict exists, else `en_US` / `en_GB` / `en` | system language | user locale, else `en-US` |
 | Unknown `with_locale` | `Error::DictionaryNotFound` (paths searched) | `Error::UnsupportedLocale` | `Error::UnsupportedLocale` |
 | Empty locale | `Error::InvalidLocale` | `Error::InvalidLocale` | `Error::InvalidLocale` |
 | Suggestions | yes | yes | yes |
 | `ignore` | yes (this handle only) | yes (this document tag only) | yes (this checker only) |
-| `learn` / `unlearn` | personal `$XDG_DATA_HOME/spellkit/<locale>.words` + Hunspell | `learnWord` / `unlearnWord` | `Add` / `ISpellChecker2::Remove` |
+| `learn` / `unlearn` | personal `$XDG_DATA_HOME/spellkit/<locale>.words` + Hunspell (or Spellbook) | `learnWord` / `unlearnWord` | `Add` / `ISpellChecker2::Remove` |
 | `has_learned` | personal wordlist set | `hasLearnedWord` | scan `default.dic` |
 | `available_locales` | stems with both `.aff` and `.dic` (`DICPATH`, XDG, system dirs, Flatpak) | `availableLanguages` | `SupportedLanguages` |
 | `Send` / `Sync` | no | no | no |
@@ -103,7 +103,7 @@ Word breaks are **not** identical: Linux uses the dictionary `.aff` (`WORDCHARS`
 
 ## Spellkit vs other approaches
 
-**Why not Spellbook?** Use Spellbook when you want a portable engine and bundled (or app-shipped) dictionaries. Use Spellkit when you want the OS dictionaries, native suggestions, and minimal integration.
+**Why not Spellbook?** Use Spellbook when you want a portable engine and bundled (or app-shipped) dictionaries. Use Spellkit when you want the OS dictionaries, native suggestions, and minimal integration. On Linux, Spellkit's `spellbook` feature checks with Spellbook in place of the Hunspell library, still with the system's dictionaries (see [Without the Hunspell library](#without-the-hunspell-library)).
 
 **Why not Hunspell directly?** You would own dictionary discovery, FFI, and a second implementation for macOS and Windows. Spellkit is that integration.
 
@@ -114,17 +114,36 @@ Word breaks are **not** identical: Linux uses the dictionary `.aff` (`WORDCHARS`
 - empty locale → `Error::InvalidLocale`
 - Linux missing `.aff`/`.dic` → `Error::DictionaryNotFound` (includes search paths)
 - macOS / Windows language not installed → `Error::UnsupportedLocale`
-- backend failed to start (null Hunspell handle, COM factory, empty macOS language) → `Error::InitializationFailed`
+- backend failed to start (null Hunspell handle, a dictionary Spellbook can't read, COM factory, empty macOS language) → `Error::InitializationFailed`
 
 ## Linux packages
 
 - Arch: `pacman -S hunspell hunspell-en_us pkgconf`
 - Debian/Ubuntu: `apt install libhunspell-dev hunspell-en-us pkg-config`
-- Extra languages used in CI: `hunspell-de-de`, `hunspell-fr`
+- Extra languages used in CI: `hunspell-de-de`, `hunspell-fr` (and `hunspell-de-at-frami` with the `spellbook` feature)
 
 Build needs the Hunspell development package and pkg-config. Runtime needs the Hunspell shared library and language dictionaries. A missing `.so` fails when the process loads, not as `Error::*`.
 
 Without a dictionary, `Checker::new()` returns `Error::DictionaryNotFound`.
+
+### Without the Hunspell library
+
+The optional `spellbook` feature checks with [Spellbook], a pure-Rust spell checker that reads Hunspell dictionaries, instead of linking the Hunspell library:
+
+    cargo add spellkit --features spellbook
+
+It needs no system library or pkg-config, only the dictionaries (`hunspell-en-us`, ...). Dictionary search, word breaks and the personal wordlist are the same. The main differences from the Hunspell library:
+
+- Dictionaries must be UTF-8 or ISO8859-1 (`SET` in the `.aff`), and some distributions' dictionaries fail, such as Ubuntu 24.04's Polish and Greek (other encodings) and Danish, Turkish and Hungarian (quirks only the Hunspell library tolerates). They return `Error::InitializationFailed`, and `Checker::new()` then doesn't fall back to another language.
+- `available_locales()` still lists dictionaries the feature can't load.
+- Spellbook is its own implementation, so a few words can be judged differently (some Esperanto words the Hunspell library accepts, for example).
+- Suggestions can differ: other words, not only another order.
+- Learned and ignored words aren't accepted in all of Hunspell's case forms: after `ignore("McZorble")`, Hunspell also accepts `MCZORBLE`, Spellbook doesn't. A word the dictionary forbids (`Arbeitsgeber` in German) or that was unlearned is accepted after `ignore` or `learn` only exactly as written.
+- The feature switches the engine for the whole build: if any crate in the dependency graph enables it, every `Checker` uses Spellbook.
+
+Spellbook is MPL-2.0 and only built with the feature. The feature does nothing on macOS and Windows.
+
+[Spellbook]: https://github.com/helix-editor/spellbook
 
 ## Examples
 

@@ -1,5 +1,9 @@
 //! Cross-platform native spell checking: [`NSSpellChecker`] on macOS, [`ISpellChecker`]
-//! on Windows, and [`hunspell`] with system dictionaries on other Unix.
+//! on Windows, and [`hunspell`] with system dictionaries on other Unix. With the
+//! `spellbook` feature, other Unix checks with [Spellbook], a pure-Rust spell checker that
+//! reads Hunspell dictionaries, instead of linking the Hunspell library. It still uses the
+//! system's dictionaries; the README section "Without the Hunspell library" lists the
+//! main differences.
 //!
 //! Spellkit does not bundle dictionaries or implement its own spelling algorithm.
 //! Use it when you want OS dictionaries and a small API; use a crate like Spellbook
@@ -27,6 +31,7 @@
 //! [`ISpellChecker`]: https://docs.microsoft.com/en-us/windows/desktop/api/spellcheck/nn-spellcheck-ispellchecker
 //! [`NSSpellChecker`]: https://developer.apple.com/documentation/appkit/nsspellchecker
 //! [`hunspell`]: https://hunspell.github.io/
+//! [Spellbook]: https://github.com/helix-editor/spellbook
 use cfg_if::cfg_if;
 use std::fmt;
 use std::marker::PhantomData;
@@ -59,7 +64,9 @@ pub enum Error {
         searched: Vec<PathBuf>,
     },
     /// The backend started but failed (null Hunspell handle, COM factory, empty
-    /// macOS system language). Soft-disable spellcheck; do not crash the app.
+    /// macOS system language). With the `spellbook` feature, also a dictionary that
+    /// isn't UTF-8 or ISO8859-1, or that Spellbook can't parse. Soft-disable
+    /// spellcheck; do not crash the app.
     InitializationFailed {
         locale: Option<String>,
         message: String,
@@ -277,7 +284,8 @@ impl Checker {
 
     /// Ignore `word` for future [`Checker::check`] calls on **this** instance.
     ///
-    /// - **Linux:** this Hunspell handle only.
+    /// - **Linux:** this Hunspell handle only (with the `spellbook` feature, this
+    ///   checker only, and in fewer case forms than Hunspell accepts).
     /// - **macOS:** this document tag only.
     /// - **Windows:** this COM checker only.
     ///
@@ -291,7 +299,8 @@ impl Checker {
     ///
     /// - **macOS:** [`NSSpellChecker::learnWord`] (system learned words).
     /// - **Windows:** [`ISpellChecker::Add`] (`%AppData%\\Microsoft\\Spelling\\...`).
-    /// - **Linux:** append to the Spellkit personal wordlist and `Hunspell_add`.
+    /// - **Linux:** append to the Spellkit personal wordlist and `Hunspell_add` (with
+    ///   the `spellbook` feature, add to Spellbook's dictionary).
     ///
     /// Unlike [`Checker::ignore`], this survives process restart (and on macOS/Windows
     /// may affect other apps using the system checker).
@@ -303,7 +312,8 @@ impl Checker {
     ///
     /// - **macOS:** `unlearnWord`
     /// - **Windows:** `ISpellChecker2::Remove` (fail with [`Error::Io`] if QI fails)
-    /// - **Linux:** remove from personal wordlist + `Hunspell_remove`
+    /// - **Linux:** remove from personal wordlist + `Hunspell_remove` (with the
+    ///   `spellbook` feature, Spellbook's `remove_stem`)
     pub fn unlearn(&mut self, word: &str) -> Result<(), Error> {
         self.0.unlearn(word)
     }
@@ -590,6 +600,18 @@ mod tests {
         assert!(!checker.suggest("bonjoour").is_empty());
     }
 
+    // Only with Spellbook: the Hunspell backend passes UTF-8 words to this ISO8859-1 dictionary.
+    #[test]
+    #[cfg(all(unix, not(target_os = "macos"), feature = "spellbook"))]
+    fn hunspell_de_at_frami() {
+        let Some(checker) = unix_locale_or_skip(&["de_AT_frami"]) else {
+            return;
+        };
+        assert!(checker.is_correct("Mädchen"));
+        assert!(!checker.is_correct("Mädchenn"));
+        assert!(checker.suggest("Mädchn").iter().any(|s| s == "Mädchen"));
+    }
+
     #[test]
     fn utf8_range() {
         let text = "café beleeve";
@@ -666,6 +688,24 @@ mod tests {
     }
 
     #[test]
+    #[cfg(all(unix, not(target_os = "macos")))]
+    fn ignore_slash_is_not_flags() {
+        let mut checker = Checker::with_locale("en_US").unwrap();
+        // `G` is en_US's `-ing` suffix flag in a `.dic` line.
+        checker.ignore("spellkitslashxyz/G");
+        assert_eq!(checker.check("spellkitslashxyz").count(), 1);
+        assert_eq!(checker.check("spellkitslashxyzing").count(), 1);
+    }
+
+    #[test]
+    #[cfg(all(unix, not(target_os = "macos")))]
+    fn ignore_long_word() {
+        let mut checker = Checker::with_locale("en_US").unwrap();
+        // Spellbook panics adding a word over 65,535 bytes.
+        checker.ignore(&"a".repeat(65_536));
+    }
+
+    #[test]
     fn new_succeeds() {
         assert!(Checker::with_locale("en_US").is_ok());
     }
@@ -698,8 +738,13 @@ mod tests {
         );
     }
 
+    /// Held by tests that write the personal wordlist (one per locale): `unlearn` rewrites it
+    /// from its checker's learned words, dropping any that another test learned meanwhile.
+    static WORDLIST: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn learn_then_has_learned() {
+        let _wordlist = WORDLIST.lock().unwrap_or_else(|e| e.into_inner());
         let mut checker = Checker::with_locale("en_US").unwrap();
         let word = "spellkitlearnwordxyz";
         let _ = checker.unlearn(word);
@@ -716,6 +761,43 @@ mod tests {
 
         checker.unlearn(word).unwrap();
         assert!(!checker.has_learned(word));
+
+        // Unlearning takes effect at once, and learning again undoes it.
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            assert_eq!(checker.check(word).count(), 1);
+            checker.learn(word).unwrap();
+            assert_eq!(checker.check(word).count(), 0);
+            checker.unlearn(word).unwrap();
+            assert_eq!(checker.check(word).count(), 1);
+        }
+    }
+
+    // Each learned or ignored word is an entry of its own, as in Hunspell, so unlearning
+    // another word doesn't take it away.
+    #[test]
+    #[cfg(all(unix, not(target_os = "macos")))]
+    fn unlearn_keeps_other_case() {
+        let _wordlist = WORDLIST.lock().unwrap_or_else(|e| e.into_inner());
+        let mut checker = Checker::with_locale("en_US").unwrap();
+        checker.learn("spellkitcasexyz").unwrap();
+        checker.learn("Spellkitcasexyz").unwrap();
+        checker.unlearn("spellkitcasexyz").unwrap();
+        assert_eq!(checker.check("spellkitcasexyz").count(), 1);
+        assert!(checker.has_learned("Spellkitcasexyz"));
+        assert_eq!(checker.check("Spellkitcasexyz").count(), 0);
+        checker.unlearn("Spellkitcasexyz").unwrap();
+    }
+
+    #[test]
+    #[cfg(all(unix, not(target_os = "macos")))]
+    fn unlearn_keeps_ignored_form() {
+        let _wordlist = WORDLIST.lock().unwrap_or_else(|e| e.into_inner());
+        let mut checker = Checker::with_locale("en_US").unwrap();
+        checker.ignore("cats");
+        checker.unlearn("cat").unwrap();
+        assert_eq!(checker.check("cat").count(), 1);
+        assert_eq!(checker.check("cats").count(), 0);
     }
 
     #[test]

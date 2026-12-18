@@ -28,6 +28,14 @@ features = [
     "Win32_System_Com",
 ]
 
+[target.'cfg(all(unix, not(target_os="macos")))'.dependencies]
+spellbook = { version = "0.4.2", optional = true }
+
+[features]
+# Check with Spellbook, a pure-Rust spell checker that reads Hunspell dictionaries, instead of
+# linking the system Hunspell library (Linux / other Unix). Still uses the system's dictionaries.
+spellbook = ["dep:spellbook"]
+
 [build-dependencies]
 pkg-config = "0.3"
 
