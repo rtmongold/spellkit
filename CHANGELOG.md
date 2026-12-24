@@ -6,6 +6,8 @@ This project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-24
+
 ### Fixed
 - Linux `Checker::new()` / `with_locale` no longer leak the Hunspell handle when reading the personal wordlist fails
 
