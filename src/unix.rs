@@ -144,6 +144,26 @@ fn load_personal(
     Ok((learned, personal_path))
 }
 
+fn finish_checker(
+    hunspell: *mut Hunhandle,
+    locale: String,
+    word_chars: WordChars,
+) -> Result<Checker, Error> {
+    match load_personal(hunspell, &locale) {
+        Ok((learned, personal_path)) => Ok(Checker {
+            hunspell,
+            locale,
+            word_chars,
+            learned,
+            personal_path,
+        }),
+        Err(e) => {
+            unsafe { Hunspell_destroy(hunspell) };
+            Err(e)
+        }
+    }
+}
+
 fn append_word(path: &Path, word: &str) -> Result<(), Error> {
     if let Some(parent) = path.parent() {
         create_dir_all(parent).map_err(|e| Error::Io {
@@ -311,41 +331,20 @@ impl Checker {
             }
             match open_dictionary(&candidates) {
                 Ok((handle, locale, word_chars)) => {
-                    let (learned, personal_path) = load_personal(handle, &locale)?;
-                    return Ok(Checker {
-                        hunspell: handle,
-                        locale,
-                        word_chars,
-                        learned,
-                        personal_path,
-                    });
+                    return finish_checker(handle, locale, word_chars);
                 }
                 Err(Error::DictionaryNotFound { .. }) => {}
                 Err(e) => return Err(e),
             }
         }
         let (handle, locale, word_chars) = open_dictionary(DEFAULT_LOCALES)?;
-        let (learned, personal_path) = load_personal(handle, &locale)?;
-        Ok(Checker {
-            hunspell: handle,
-            locale,
-            word_chars,
-            learned,
-            personal_path,
-        })
+        finish_checker(handle, locale, word_chars)
     }
 
     pub fn with_locale(raw: &str, hunspell_locale: &str, _bcp47: &str) -> Result<Self, Error> {
         let candidates = crate::lookup_candidates(raw, hunspell_locale);
         let (hunspell, locale, word_chars) = open_dictionary(&candidates)?;
-        let (learned, personal_path) = load_personal(hunspell, &locale)?;
-        Ok(Checker {
-            hunspell,
-            locale,
-            word_chars,
-            learned,
-            personal_path,
-        })
+        finish_checker(hunspell, locale, word_chars)
     }
 
     pub fn locale(&self) -> &str {
